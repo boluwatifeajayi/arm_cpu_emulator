@@ -24,6 +24,8 @@ int flag_ZERO = 0;
 int flag_CARRY = 0;
 int flag_OVERFLOW = 0;
 
+int shifter_carry = 0; // carry out of the barrel shifter, logical instructions with S copy this into C
+
 
 #define PROGRAM_COUNTER register_array[15] //tracks where the program is and incremenrs by 4, r15 for arm
 #define STACK_POINTER register_array[13] // tracks the top of the stack address r13
@@ -138,41 +140,65 @@ void update_nz(uint32_t result) {
 }
 
 // handles the flads after an addition operation, needs to check for carry and overflow which are different things, also updates N and Z
-void update_flags_add(uint32_t a, uint32_t b, uint32_t result) {
+// carry_in is 0 for ADD/CMN and the old carry flag for ADC
+void update_flags_add(uint32_t a, uint32_t b, int carry_in, uint32_t result) {
   update_nz(result);
-  // carry if result wrapped around
-  flag_CARRY = (result < a) ? 1 : 0;
+  // carry if the full sum doesnt fit in 32 bits
+  flag_CARRY = ((uint64_t)a + b + carry_in > 0xFFFFFFFF) ? 1 : 0;
   // overflow if signs are wrong
   flag_OVERFLOW = (((a ^ result) & (b ^ result)) >> 31) & 1;
 }
 
 // handles the flags after a subtraction operation, carry in subtraction means no borrow so its set if a is greater or equal to b, overflow is if the signs are wrong, also updates N and Z
-void update_flags_sub(uint32_t a, uint32_t b, uint32_t result) {
+// borrow_in is 0 for SUB/RSB/CMP and 1 for SBC/RSC when the old carry flag was clear
+void update_flags_sub(uint32_t a, uint32_t b, int borrow_in, uint32_t result) {
   update_nz(result);
-  flag_CARRY = (a >= b) ? 1 : 0;
+  flag_CARRY = (a >= (uint64_t)b + borrow_in) ? 1 : 0;
   flag_OVERFLOW = (((a ^ b) & (a ^ result)) >> 31) & 1;
 }
 
+// update N, Z and C for the logical instructions (AND, ORR, MOV etc), V is not touched
+void update_flags_logical(uint32_t result) {
+  update_nz(result);
+  flag_CARRY = shifter_carry;
+}
+
  // Applies bit shifting to a value based on the shift type and amount, moves the bits around
+ // also records the last bit shifted out in shifter_carry. C cant shift a 32 bit value by 32 or more, so those are handled separately
 uint32_t do_shift(uint32_t val, int shift_type, int amount) {
+  shifter_carry = flag_CARRY; // a shift of 0 leaves the carry as it was
   if (amount == 0)
     return val;
 
   switch (shift_type) {
   case 0: // LSL
-    return val << amount; // logical shift left
+    shifter_carry = (amount <= 32) ? (val >> (32 - amount)) & 1 : 0;
+    return (amount < 32) ? val << amount : 0; // logical shift left
   case 1: // LSR
-    return val >> amount; // logical shift right
+    shifter_carry = (amount <= 32) ? (val >> (amount - 1)) & 1 : 0;
+    return (amount < 32) ? val >> amount : 0; // logical shift right
   case 2: // ASR - arithmetic shift right (sign extend)
+    if (amount > 32)
+      amount = 32; // everything is already the sign bit by then
+    shifter_carry = (val >> (amount - 1)) & 1;
+    if (amount == 32)
+      return (val >> 31) ? 0xFFFFFFFF : 0;
     return (uint32_t)((int32_t)val >> amount); // arithmetic shift right same as LSR but the left fills with whatever the top bit was. So negative numbers stay negative.
   case 3: // ROR - rotate right
     amount = amount & 31; 
-    if (amount == 0)
-      return val;
-    return (val >> amount) | (val << (32 - amount)); // rotate right  bits that fall off the right end come back in on the left. Nothing gets lost, it just rotates around.
+    if (amount != 0)
+      val = (val >> amount) | (val << (32 - amount)); // rotate right  bits that fall off the right end come back in on the left. Nothing gets lost, it just rotates around.
+    shifter_carry = (val >> 31) & 1;
+    return val;
   default:
     return val;
   }
+}
+
+// RRX - rotate right by one bit through the carry flag
+uint32_t do_rrx(uint32_t val) {
+  shifter_carry = val & 1;
+  return (val >> 1) | ((uint32_t)flag_CARRY << 31);
 }
 
 // get shift type name as string for printing assembly
@@ -223,11 +249,6 @@ uint32_t decode_operand2(INSTRUCTION inst, int is_imm, char *out_str) {
     int rotate = (inst >> 8) & 0xF;
     uint32_t imm = inst & 0xFF;
     uint32_t val = do_shift(imm, 3, rotate * 2); // ROR
-    if (rotate != 0) {
-      val = (imm >> (rotate * 2)) | (imm << (32 - rotate * 2));
-    } else {
-      val = imm;
-    }
     sprintf(out_str, "#%u", val);
     return val;
   } else {
@@ -240,12 +261,6 @@ uint32_t decode_operand2(INSTRUCTION inst, int is_imm, char *out_str) {
       // shift amount comes from a register
       int rs = (inst >> 8) & 0xF;
       int amount = register_array[rs] & 0xFF;
-      // special case: rrx
-      if (shift_type == 3 && amount == 0) {
-        uint32_t result = (register_array[rm] >> 1) | (flag_CARRY << 31);
-        sprintf(out_str, "%s, rrx", reg_name(rm));
-        return result;
-      }
       uint32_t result = do_shift(register_array[rm], shift_type, amount);
       sprintf(out_str, "%s, %s %s", reg_name(rm), shift_name(shift_type),
               reg_name(rs));
@@ -254,15 +269,18 @@ uint32_t decode_operand2(INSTRUCTION inst, int is_imm, char *out_str) {
       int amount = (inst >> 7) & 0x1F;
       // special case: RRX (ror with amount 0 is actually RRX)
       if (shift_type == 3 && amount == 0) {
-        uint32_t result = (register_array[rm] >> 1) | (flag_CARRY << 31);
+        uint32_t result = do_rrx(register_array[rm]);
         sprintf(out_str, "%s, rrx", reg_name(rm));
         return result;
       }
       // lsl #0 is just the register itself
       if (amount == 0 && shift_type == 0) {
         sprintf(out_str, "%s", reg_name(rm));
-        return register_array[rm];
+        return do_shift(register_array[rm], shift_type, 0);
       }
+      // lsr #0 and asr #0 are how the encoding writes a shift of 32
+      if (amount == 0)
+        amount = 32;
       uint32_t result = do_shift(register_array[rm], shift_type, amount);
       sprintf(out_str, "%s, %s #%d", reg_name(rm), shift_name(shift_type),
               amount);
@@ -302,6 +320,9 @@ void do_data_processing(INSTRUCTION inst, int cond) {
   uint32_t op2 = decode_operand2(inst, is_imm, op2_str); // operand2 is the shifted register or immediate value, and we also get a string for disassembly
   uint32_t op1 = register_array[rn]; // operand1 is always the value in rn the first first source register number
   uint32_t result = 0;
+  int executes = check_cond(cond); // decide this before any flags change, a skipped instruction must not touch them
+  int update_flags = set_flags && executes;
+  int borrow = 1 - flag_CARRY; // SBC and RSC take one more away when carry is clear
 
   // figure out the operaton it is 
   const char *mnem = "???"; // will hold the mnemonic for disassembly, default to ??? if we dont recognize it
@@ -313,102 +334,104 @@ void do_data_processing(INSTRUCTION inst, int cond) {
   case 0x0: // AND
     mnem = "and";
     result = op1 & op2;
-    if (set_flags)
-    // AND updates N and Z based on the result, but doesnt affect C or V
-      update_nz(result);
+    if (update_flags)
+    // AND updates N and Z based on the result and C from the shifter, but doesnt affect V
+      update_flags_logical(result);
     break;
   case 0x1: // EOR
     mnem = "eor";
     result = op1 ^ op2;
-    if (set_flags)
-      update_nz(result);
+    if (update_flags)
+      update_flags_logical(result);
     break;
   case 0x2: // SUB
     mnem = "sub";
     result = op1 - op2;
-    if (set_flags)
-      update_flags_sub(op1, op2, result);
+    if (update_flags)
+      update_flags_sub(op1, op2, 0, result);
     break;
   case 0x3: // RSB - reverse subtract
     mnem = "rsb";
     result = op2 - op1;
-    if (set_flags)
-      update_flags_sub(op2, op1, result);
+    if (update_flags)
+      update_flags_sub(op2, op1, 0, result);
     break;
   case 0x4: // ADD
     mnem = "add";
     result = op1 + op2;
-    if (set_flags)
-      update_flags_add(op1, op2, result);
+    if (update_flags)
+      update_flags_add(op1, op2, 0, result);
     break;
   case 0x5: // ADC - add with carry
     mnem = "adc";
     result = op1 + op2 + flag_CARRY;
-    if (set_flags)
-      update_flags_add(op1, op2, result);
+    if (update_flags)
+      update_flags_add(op1, op2, flag_CARRY, result);
     break;
   case 0x6: // SBC - subtract with carry
     mnem = "sbc";
-    result = op1 - op2 - (1 - flag_CARRY);
-    if (set_flags)
-      update_flags_sub(op1, op2, result);
+    result = op1 - op2 - borrow;
+    if (update_flags)
+      update_flags_sub(op1, op2, borrow, result);
     break;
   case 0x7: // RSC
     mnem = "rsc";
-    result = op2 - op1 - (1 - flag_CARRY);
-    if (set_flags)
-      update_flags_sub(op2, op1, result);
+    result = op2 - op1 - borrow;
+    if (update_flags)
+      update_flags_sub(op2, op1, borrow, result);
     break;
   case 0x8: // TST - test, just updates flags, no write
     mnem = "tst";
     result = op1 & op2;
     write_result = 0;
-    if (set_flags)
-      update_nz(result);
+    if (update_flags)
+      update_flags_logical(result);
     break;
   case 0x9: // TEQ - test equivalence
     mnem = "teq";
     result = op1 ^ op2;
     write_result = 0;
-    if (set_flags)
-      update_nz(result);
+    if (update_flags)
+      update_flags_logical(result);
     break;
   case 0xA: // CMP - compare
     mnem = "cmp";
     result = op1 - op2;
     write_result = 0;
     // CMP always updates flags even without S bit
-    update_flags_sub(op1, op2, result);
+    if (executes)
+      update_flags_sub(op1, op2, 0, result);
     break;
   case 0xB: // CMN - compare negative
     mnem = "cmn";
     result = op1 + op2;
     write_result = 0;
-    update_flags_add(op1, op2, result);
+    if (executes)
+      update_flags_add(op1, op2, 0, result);
     break;
   case 0xC: // ORR
     mnem = "orr";
     result = op1 | op2;
-    if (set_flags)
-      update_nz(result);
+    if (update_flags)
+      update_flags_logical(result);
     break;
   case 0xD: // MOV - just moves op2 into rd
     mnem = "mov";
     result = op2;
-    if (set_flags)
-      update_nz(result);
+    if (update_flags)
+      update_flags_logical(result);
     break;
   case 0xE: // BIC - bit clear
     mnem = "bic";
     result = op1 & ~op2;
-    if (set_flags)
-      update_nz(result);
+    if (update_flags)
+      update_flags_logical(result);
     break;
   case 0xF: // MVN - move not
     mnem = "mvn";
     result = ~op2;
-    if (set_flags)
-      update_nz(result);
+    if (update_flags)
+      update_flags_logical(result);
     break;
   }
 
@@ -432,7 +455,7 @@ void do_data_processing(INSTRUCTION inst, int cond) {
   }
 
   // write result if needed and condition passes
-  if (write_result && check_cond(cond)) {
+  if (write_result && executes) {
     register_array[rd] = result;
   }
 }
@@ -494,12 +517,14 @@ void do_mem_transfer(INSTRUCTION inst, int cond) {
 
     if (shift_type == 3 && amount == 0) {
       // RRX
-      offset = (register_array[rm] >> 1) | (flag_CARRY << 31);
+      offset = do_rrx(register_array[rm]);
       sprintf(offset_str, "%sr%d, rrx", up ? "" : "-", rm);
-    } else if (amount == 0) {
+    } else if (amount == 0 && shift_type == 0) {
       offset = register_array[rm];
       sprintf(offset_str, "%s%s", up ? "" : "-", reg_name(rm));
     } else {
+      if (amount == 0)
+        amount = 32; // lsr #0 and asr #0 mean a shift of 32
       offset = do_shift(register_array[rm], shift_type, amount);
       sprintf(offset_str, "%s%s, %s #%d", up ? "" : "-", reg_name(rm),
               shift_name(shift_type), amount);

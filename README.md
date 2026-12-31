@@ -56,7 +56,7 @@ This emulator replicates that loop in software. The virtual CPU has 16 registers
 ### Compile
 
 ```bash
-gcc -o arm_emulator arm_emulator.c
+gcc -o arm_emulator emulator.c
 ```
 
 ### Run with a test file
@@ -126,7 +126,7 @@ Total cycles: 4
 ## Code structure
 
 ```
-arm_emulator.c
+emulator.c
 ├── Type definitions         — INSTRUCTION, REGISTER, BYTE
 ├── Global state             — register_array, ram_memory_array, flags, PC, SP, LR
 ├── Condition codes          — 16 #define constants for all ARM conditions
