@@ -1,0 +1,5 @@
+# macOS
+.DS_Store
+
+# Compiled emulator (build it with: gcc -o arm_emulator emulator.c)
+arm_emulator
